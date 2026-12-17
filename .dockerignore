@@ -1,0 +1,5 @@
+.git
+**/target
+openspec
+screenshots
+*.md

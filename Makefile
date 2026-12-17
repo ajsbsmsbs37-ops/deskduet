@@ -1,0 +1,50 @@
+.PHONY: build buildx run shell test lint clean
+
+REPO       ?= ghcr.io/fcwu/deskduet
+TAG        ?= latest
+# ubuntu:26.04, ubuntu:24.04, debian:13
+BASE_IMAGE ?= ubuntu:26.04
+# xfce4, gnome or labwc (labwc only on ubuntu:26.04)
+FLAVOR     ?= xfce4
+PLATFORMS  ?= linux/amd64,linux/arm64
+NAME       ?= ubuntu-desktop-test
+
+RUST_IMAGE ?= rust:1-alpine
+CARGO = docker run --rm -v $(CURDIR)/vncd:/src -v vncd-cargo:/usr/local/cargo/registry \
+	-v vncd-target:/src/target -w /src $(RUST_IMAGE) sh -c
+
+# Build the image for the local platform
+build:
+	docker build --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg FLAVOR=$(FLAVOR) \
+		-t $(REPO):$(TAG) .
+
+# Build and push a multi-arch image
+buildx:
+	docker buildx build --platform $(PLATFORMS) --build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		--build-arg FLAVOR=$(FLAVOR) -t $(REPO):$(TAG) --push .
+
+# Test run the container; the local dir is mounted under /src read-only
+run:
+	docker run --rm \
+		-p 6080:80 \
+		-v $(CURDIR):/src:ro \
+		-e USER=doro -e PASSWORD=mypassword \
+		-e RELATIVE_URL_ROOT=approot \
+		--shm-size 1g \
+		--name $(NAME) \
+		$(REPO):$(TAG)
+
+# Connect inside the running container for debugging
+shell:
+	docker exec -it $(NAME) bash
+
+# Unit and integration tests of vncd (runs in a Rust container)
+test:
+	$(CARGO) 'apk add -q musl-dev && cargo test'
+
+lint:
+	$(CARGO) 'apk add -q musl-dev && rustup component add clippy rustfmt >/dev/null && cargo fmt --check && cargo clippy --all-targets -- -D warnings'
+
+clean:
+	docker rmi $(REPO):$(TAG)
+	docker image prune -f

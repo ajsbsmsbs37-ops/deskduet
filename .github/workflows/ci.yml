@@ -1,0 +1,294 @@
+name: ci
+
+# main and pull requests build and test the images. A release tag such as
+# 4.0.0 (or v4.0.0) also publishes them as <release>-<distro>-<version>-<flavor>,
+# plus <release> and latest for ubuntu-26.04-xfce4. Changes to docs,
+# screenshots, specs and the license do not touch the images, so they skip
+# CI; tag pushes ignore path filters.
+#
+# On the 1st of every month, or when run by hand on main, CI releases the next
+# patch version (4.0.1 -> 4.0.2) from main, so the images pick up the security
+# updates of their base images. It creates the git tag and GitHub release only
+# after the images are published.
+on:
+  push:
+    branches: [main]
+    tags: ["[0-9]*", "v[0-9]*"]
+    paths-ignore: ["**.md", "screenshots/**", "openspec/**", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**.md", "screenshots/**", "openspec/**", "LICENSE"]
+  schedule:
+    - cron: "0 3 1 * *"
+  workflow_dispatch:
+
+# Shown on the GHCR package page, which reads them from the multi-arch index.
+env:
+  DESCRIPTION: DeskDuet, a desktop for humans and AI agents. Ubuntu and Debian desktop (Xfce, GNOME or labwc on Wayland) in the browser through noVNC
+  SOURCE: https://github.com/${{ github.repository }}
+
+jobs:
+  # Decide the release name and whether to publish.
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+      publish: ${{ steps.release.outputs.publish }}
+      rebuild: ${{ steps.release.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: release
+        run: |
+          release="test"; publish=false; rebuild=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* ]]; then
+            release="${GITHUB_REF_NAME#v}"; publish=true
+          elif [[ "$GITHUB_EVENT_NAME" =~ ^(schedule|workflow_dispatch)$ && "$GITHUB_REF" == refs/heads/main ]]; then
+            last="$(git tag --list | sed -n 's/^v\{0,1\}\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)"
+            IFS=. read -r major minor patch <<< "$last"
+            release="$major.$minor.$((patch + 1))"; publish=true; rebuild=true
+            if git rev-parse -q --verify "refs/tags/v$release" >/dev/null; then
+              echo "v$release already exists" >&2; exit 1
+            fi
+          fi
+          echo "release=$release publish=$publish rebuild=$rebuild"
+          { echo "release=$release"; echo "publish=$publish"; echo "rebuild=$rebuild"; } >> "$GITHUB_OUTPUT"
+
+  vncd:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vncd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # Every base x flavor on both architectures, on native runners. Each job
+  # builds and smoke-tests one image and on a release tag pushes it as a
+  # per-architecture tag that the publish job merges. labwc builds on
+  # ubuntu:26.04 only; it and gnome on ubuntu:26.04 run on Wayland.
+  image:
+    needs: [release, vncd]
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        base: ["ubuntu:24.04", "ubuntu:26.04", "debian:13"]
+        flavor: [xfce4, gnome]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - { base: "ubuntu:26.04", flavor: labwc, platform: linux/amd64 }
+          - { base: "ubuntu:26.04", flavor: labwc, platform: linux/arm64 }
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/deskduet
+      RELEASE: ${{ needs.release.outputs.release }}
+      PUBLISH: ${{ needs.release.outputs.publish }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: tags
+        run: |
+          base='${{ matrix.base }}'
+          platform='${{ matrix.platform }}'
+          # Builds that do not publish use the release "test" so the
+          # per-architecture tags still have a name.
+          echo "TAG=$RELEASE-${base/:/-}-${{ matrix.flavor }}" >> "$GITHUB_ENV"
+          echo "ARCH=${platform#linux/}" >> "$GITHUB_ENV"
+          wayland=false
+          flavor='${{ matrix.flavor }}'
+          case "$base:$flavor" in
+            *:labwc|ubuntu:26.04:gnome) wayland=true ;;
+          esac
+          echo "WAYLAND=$wayland" >> "$GITHUB_ENV"
+      - name: build
+        run: |
+          docker build --platform ${{ matrix.platform }} \
+            --build-arg BASE_IMAGE=${{ matrix.base }} --build-arg FLAVOR=${{ matrix.flavor }} \
+            -t "$IMAGE:$TAG-$ARCH" .
+      - name: smoke test
+        run: |
+          smoke() {
+            docker run -d --name desktop -p 6080:80 "$1"
+            for _ in $(seq 1 60); do
+              if curl -fs http://127.0.0.1:6080/api/health; then break; fi
+              sleep 2
+            done
+            curl -fs http://127.0.0.1:6080/api/health
+            curl -fs http://127.0.0.1:6080/ | grep -q DeskDuet
+            curl -fs http://127.0.0.1:6080/static/novnc/vnc.html | grep -q vncd-hook
+            docker exec desktop /usr/local/bin/vncd healthcheck
+            docker exec desktop chromium --version
+            if [ "$WAYLAND" = true ]; then
+              smoke_wayland
+              return
+            fi
+            session=xfce4-session
+            [ "${{ matrix.flavor }}" = gnome ] && session=gnome-shell
+            for _ in $(seq 1 30); do
+              if docker exec desktop pgrep -x "$session"; then break; fi
+              sleep 2
+            done
+            # The desktop session must run in a UTF-8 locale.
+            docker exec desktop sh -c "tr '\\0' '\\n' < /proc/\$(pgrep -x $session)/environ" | grep -qx 'LANG=C.UTF-8'
+            # One workspace by default (#283). The window manager sets the
+            # root property once it is up.
+            desktops=""
+            for _ in $(seq 1 30); do
+              desktops="$(docker exec -e DISPLAY=:1 desktop xprop -root _NET_NUMBER_OF_DESKTOPS 2>/dev/null || true)"
+              case "$desktops" in *=*) break ;; esac
+              sleep 2
+            done
+            echo "$desktops"
+            [ "$desktops" = "_NET_NUMBER_OF_DESKTOPS(CARDINAL) = 1" ]
+            if [ "${{ matrix.flavor }}" = gnome ]; then
+              sleep 5
+              docker exec desktop pgrep -x gnome-shell
+              if docker exec desktop pgrep -f gnome-session-failed; then
+                echo "GNOME session failed" >&2
+                exit 1
+              fi
+              # GNOME Terminal's server refuses to start in a non-UTF-8 locale.
+              bus="$(docker exec desktop sh -c "tr '\\0' '\\n' < /proc/\$(pgrep -x gnome-shell)/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=')"
+              docker exec -e DISPLAY=:1 -e "$bus" desktop gnome-terminal -- sleep 30
+              docker exec desktop pgrep -f gnome-terminal-server
+            fi
+            if docker exec desktop sh -c 'command -v ffmpeg'; then
+              echo "ffmpeg in an X11 image" >&2
+              exit 1
+            fi
+            docker stop -t 15 desktop
+            test "$(docker inspect -f '{{.State.ExitCode}}' desktop)" = 0
+            docker rm desktop
+          }
+          # Wayland: the compositor, its VNC server and PipeWire run, there is
+          # no Xvnc, and the state reports WebRTC.
+          smoke_wayland() {
+            compositor=labwc; procs="labwc wayvnc waybar pipewire"
+            if [ "${{ matrix.flavor }}" = gnome ]; then
+              compositor=gnome-shell; procs="gnome-shell pipewire gsd-xsettings"
+            fi
+            for p in $procs; do
+              for _ in $(seq 1 30); do
+                if docker exec desktop pgrep -x "$p"; then break; fi
+                sleep 2
+              done
+              docker exec desktop pgrep -x "$p"
+            done
+            if docker exec desktop sh -c 'command -v Xvnc'; then
+              echo "Xvnc in the Wayland image" >&2
+              exit 1
+            fi
+            docker exec desktop sh -c "tr '\\0' '\\n' < /proc/\$(pgrep -x $compositor)/environ" | grep -qx 'LANG=C.UTF-8'
+            # The VNC server answers once the desktop shows.
+            for _ in $(seq 1 30); do
+              if docker exec desktop bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900; head -c 12 <&3' | grep -q 'RFB 003.008'; then break; fi
+              sleep 2
+            done
+            docker exec desktop bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900; head -c 12 <&3' | grep -q 'RFB 003.008'
+            state="$(curl -fs 'http://127.0.0.1:6080/api/state?id=-1')"
+            echo "$state"
+            echo "$state" | grep -q '"webrtcAvailable":true'
+            # The default user is root; its PulseAudio socket is PipeWire's.
+            docker exec -e PULSE_SERVER=unix:/tmp/runtime-root/pulse/native desktop pactl info | grep -q 'Default Sink: vncd'
+            docker stop -t 15 desktop
+            test "$(docker inspect -f '{{.State.ExitCode}}' desktop)" = 0
+            docker rm desktop
+          }
+          smoke "$IMAGE:$TAG-$ARCH"
+      - name: login
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: push
+        if: env.PUBLISH == 'true'
+        run: |
+          docker push "$IMAGE:$TAG-$ARCH"
+
+  # Merge the per-architecture tags into the multi-arch tag
+  # <release>-<distro>-<version>-<flavor>.
+  publish:
+    needs: [release, image]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        base: ["ubuntu:24.04", "ubuntu:26.04", "debian:13"]
+        flavor: [xfce4, gnome]
+        include:
+          - { base: "ubuntu:26.04", flavor: labwc }
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/deskduet
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: multi-arch tags
+        run: |
+          base='${{ matrix.base }}'
+          tag="${{ needs.release.outputs.release }}-${base/:/-}-${{ matrix.flavor }}"
+          docker buildx imagetools create -t "$IMAGE:$tag" \
+            --annotation "index:org.opencontainers.image.description=$DESCRIPTION" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            "$IMAGE:$tag-amd64" "$IMAGE:$tag-arm64"
+
+  # <release> and latest = ubuntu-26.04-xfce4, pushed after every other tag:
+  # the package page lists tags newest first and uses the newest in its
+  # docker pull line. The created annotation gives the index its own digest,
+  # so the page shows it as a new version.
+  publish-head:
+    needs: [release, publish]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/deskduet
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: release and latest tags
+        run: |
+          release="${{ needs.release.outputs.release }}"
+          src="$release-ubuntu-26.04-xfce4"
+          docker buildx imagetools create -t "$IMAGE:$release" -t "$IMAGE:latest" \
+            --annotation "index:org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --annotation "index:org.opencontainers.image.description=$DESCRIPTION" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            "$IMAGE:$src-amd64" "$IMAGE:$src-arm64"
+
+  # A scheduled rebuild tags the commit it built and publishes a GitHub
+  # release. Tags created with GITHUB_TOKEN do not start another CI run.
+  tag:
+    needs: [release, publish-head]
+    if: needs.release.outputs.rebuild == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: git tag and GitHub release
+        run: |
+          release="${{ needs.release.outputs.release }}"
+          gh release create "v$release" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$release" --generate-notes \
+            --notes "Monthly rebuild of main with the current packages of the base images. Images: \`ghcr.io/$GITHUB_REPOSITORY:$release\` and \`$release-<base>-<flavor>\`."
